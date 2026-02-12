@@ -1,0 +1,174 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-latest
+    env:
+      DERIVED_DATA_PATH: ${{ github.workspace }}/DerivedData
+      BUILD_LOG_PATH: ${{ github.workspace }}/build-unsigned.log
+      ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest installed Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Installed Xcode apps:"
+          ls -1 /Applications | grep -E '^Xcode.*\.app$' || true
+
+          newest_xcode="$(ls -1d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n1 || true)"
+          if [[ -z "${newest_xcode}" ]]; then
+            echo "::error::No Xcode installation found under /Applications."
+            exit 1
+          fi
+
+          echo "Selecting Xcode at: ${newest_xcode}"
+          sudo xcode-select -s "${newest_xcode}/Contents/Developer"
+
+          xcodebuild -version
+          swift --version
+
+      - name: Detect project/workspace and scheme
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if compgen -G "*.xcworkspace" > /dev/null; then
+            container_flag="-workspace"
+            container_path="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit | sed 's#^./##')"
+          elif compgen -G "*.xcodeproj" > /dev/null; then
+            container_flag="-project"
+            container_path="$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit | sed 's#^./##')"
+          else
+            echo "::error::No .xcworkspace or .xcodeproj found in repository root."
+            exit 1
+          fi
+
+          echo "Using ${container_flag#-}: ${container_path}"
+          list_output="$(xcodebuild ${container_flag} "${container_path}" -list 2>&1 | tee /tmp/xcodebuild-list.log)"
+          echo "${list_output}"
+
+          schemes=$(awk '/Schemes:/{flag=1;next}/^[^[:space:]]/{flag=0}flag && NF{print $1}' /tmp/xcodebuild-list.log)
+          if [[ -z "${schemes}" ]]; then
+            echo "::error::No shared schemes discovered. Ensure at least one scheme is shared in ${container_path}."
+            exit 1
+          fi
+
+          detected_scheme=""
+          while IFS= read -r scheme; do
+            if [[ "${scheme}" != *"Tests"* ]]; then
+              detected_scheme="${scheme}"
+              break
+            fi
+          done <<< "${schemes}"
+
+          if [[ -z "${detected_scheme}" ]]; then
+            detected_scheme="$(echo "${schemes}" | head -n1)"
+          fi
+
+          echo "Detected scheme: ${detected_scheme}"
+          {
+            echo "container_flag=${container_flag}"
+            echo "container_path=${container_path}"
+            echo "scheme=${detected_scheme}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Swift package dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            ${{ steps.detect.outputs.container_flag }} "${{ steps.detect.outputs.container_path }}" \
+            -scheme "${{ steps.detect.outputs.scheme }}" \
+            -resolvePackageDependencies \
+            -skipPackagePluginValidation \
+            -skipMacroValidation
+
+      - name: Build unsigned app for generic iOS device
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${DERIVED_DATA_PATH}" "${ARTIFACTS_DIR}"
+
+          echo "DerivedData path: ${DERIVED_DATA_PATH}"
+          echo "Build log path: ${BUILD_LOG_PATH}"
+
+          build_cmd=(
+            xcodebuild
+            "${{ steps.detect.outputs.container_flag }}" "${{ steps.detect.outputs.container_path }}"
+            -scheme "${{ steps.detect.outputs.scheme }}"
+            -configuration Release
+            -destination "generic/platform=iOS"
+            -derivedDataPath "${DERIVED_DATA_PATH}"
+            -skipPackagePluginValidation
+            -skipMacroValidation
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=""
+            DEVELOPMENT_TEAM=""
+            PROVISIONING_PROFILE_SPECIFIER=""
+            build
+          )
+
+          echo "Executing build command: ${build_cmd[*]}"
+          if ! "${build_cmd[@]}" 2>&1 | tee "${BUILD_LOG_PATH}"; then
+            echo "::group::SDK and toolchain diagnostics"
+            xcodebuild -showsdks || true
+            echo "::endgroup::"
+            echo "::error::xcodebuild failed. This may be due to SDK/toolchain mismatch (for example, project requires a newer iOS SDK than the runner image provides). Use the newest macOS runner image and ensure the newest Xcode is selected."
+            exit 1
+          fi
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          products_dir="${DERIVED_DATA_PATH}/Build/Products"
+          echo "Products directory: ${products_dir}"
+          ls -la "${products_dir}" || true
+
+          app_path="$(find "${products_dir}" -type d -path '*-iphoneos/*.app' | head -n1)"
+          if [[ -z "${app_path}" ]]; then
+            echo "::error::Could not locate built .app under ${products_dir}."
+            exit 1
+          fi
+
+          app_name="$(basename "${app_path}" .app)"
+          echo "Built app path: ${app_path}"
+
+          payload_dir="${ARTIFACTS_DIR}/Payload"
+          rm -rf "${payload_dir}"
+          mkdir -p "${payload_dir}"
+          cp -R "${app_path}" "${payload_dir}/"
+
+          ipa_path="${ARTIFACTS_DIR}/${app_name}-unsigned.ipa"
+          (
+            cd "${ARTIFACTS_DIR}"
+            /usr/bin/zip -qry "${ipa_path}" Payload
+          )
+
+          echo "IPA created at: ${ipa_path}"
+          ls -lh "${ipa_path}"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: ${{ env.ARTIFACTS_DIR }}/*-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build logs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-logs
+          path: ${{ env.BUILD_LOG_PATH }}
+          if-no-files-found: error
