@@ -53,3 +53,22 @@ Localframe showcases how to integrate Apple’s [Image Playground framework](htt
         self.generatedImages = generatedImages + [image.cgImage]
     }
     ```
+
+## GitHub Actions: Unsigned IPA Build
+
+This repository includes a workflow at `.github/workflows/build-unsigned-ipa.yml` that builds an **unsigned** iOS `.ipa` on GitHub Actions (macOS runner).
+
+What it does:
+- Detects the Xcode project/workspace and shared app scheme.
+- Selects the newest installed Xcode and prints `xcodebuild` / `swift` versions.
+- Builds for `generic/platform=iOS` with code signing explicitly disabled.
+- Packages the built `.app` into a `Payload/` directory and zips it as `*-unsigned.ipa`.
+- Uploads both the IPA and build logs as workflow artifacts.
+
+How to run it:
+1. Open the **Actions** tab in GitHub.
+2. Select **Build Unsigned IPA**.
+3. Click **Run workflow**.
+4. After completion, download artifacts:
+   - `unsigned-ipa` (contains the unsigned `.ipa`)
+   - `xcodebuild-logs` (contains raw build logs for debugging)
